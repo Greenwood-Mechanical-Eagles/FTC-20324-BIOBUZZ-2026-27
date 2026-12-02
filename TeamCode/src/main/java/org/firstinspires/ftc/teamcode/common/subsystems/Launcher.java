@@ -77,7 +77,7 @@ public class Launcher {
     // and driving it proved that backwards -- the left bumper was pushing pollen
     // back out. setClearingJam() uses -FEED_POWER, so this one sign flips both
     // feeding and jam-clearing together.
-    public static double FEED_POWER = -1.0;
+    public static double FEED_POWER = 1.0;
 
     // Smallest speed the D-pad fine-tune can go down to.
     public static double MIN_ADJUST_RPM = 100;
