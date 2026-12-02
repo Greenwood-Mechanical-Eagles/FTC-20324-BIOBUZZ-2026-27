@@ -16,7 +16,10 @@ dependencies {
     implementation 'org.firstinspires.ftc:Vision:12.0.0'
     implementation 'androidx.appcompat:appcompat:1.2.0'
     implementation 'com.pedropathing:revhub:3.0.1'
-    implementation 'com.pedropathing:tuning:1.0.0'
+
+    // Possibly causes a dependency bug that makes it where updating configs in the dashboard
+    // do not show up on the robot. Commenting out for now to test it. Un comment if you want to tune again
+    // implementation 'com.pedropathing:tuning:1.0.0'
     implementation 'com.pedropathing.ivy:pedro:1.1.1'
 
     // FTC Dashboard: live tuning of @Config constants at
