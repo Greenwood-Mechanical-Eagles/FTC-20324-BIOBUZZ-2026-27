@@ -28,9 +28,9 @@ Join the Control Hub's wifi, then open:
 | **FTC Dashboard** (edit constants live) | **http://192.168.43.1:8080/dash** |
 | Robot Console (logs, config, wifi) | http://192.168.43.1:8080 |
 
-Five classes are exposed (`@Config`), so their constants appear in the dashboard
-while an OpMode runs: `Launcher`, `Intake`, `Robot`, `RobotCommands`,
-`ShootAndParkPaths`.
+Six classes are exposed (`@Config`), so their constants appear in the dashboard
+while an OpMode runs: `Launcher`, `ShotPreset`, `Intake`, `Robot`,
+`RobotCommands`, `ShootAndParkPaths`.
 
 **Which edits take effect instantly, and which need a re-INIT:**
 
@@ -38,17 +38,22 @@ while an OpMode runs: `Launcher`, `Intake`, `Robot`, `RobotCommands`,
 | --- | --- |
 | `SHOT_DIP_RPM`, `SHOT_RECOVER_RPM` | `SHOOT_HEADING`, `START_HEADING` |
 | `RPM_TOLERANCE`, `KEEP_FIRING_DROP_RPM` | — poses are built once in the |
-| all `Intake.STALL_*`, `TARGET_RPM` | constructor, so the path does not |
-| `Robot.STRAFE_SIGN` / `TURN_SIGN` | change under a running OpMode |
+| `Launcher.P` / `I` / `F` | constructor, so the path does not |
+| `BOOST_WINDOW_RPM`, `BOOST_HYSTERESIS_RPM` | change under a running OpMode |
+| `ShotPreset.LINE_RPM` / `WALL_RPM` / … | |
+| all `Intake.STALL_*`, `TARGET_RPM` | |
+| `Robot.STRAFE_SIGN` / `TURN_SIGN` | |
 | the four `RobotCommands` timeouts | |
 
-`Launcher.P` and `F` are in between: they are pushed to the motor controller on
-construction and whenever the flywheel leaves boost, so a change lands on the
-next spin-up rather than immediately.
+**The shot speeds are now live.** `ShotPreset.WALL_RPM` and friends move a wheel
+that is *already spinning* — `Launcher` re-reads the selected preset every loop.
+So you can hold the wheel at speed, drag `WALL_RPM`, and watch where the pollen
+land, instead of landing-then-rebuilding. Gamepad 2's D-pad ±100 RPM still works
+and stacks on top as a trim; telemetry shows it as `Shot: WALL +100 trim`.
 
-**`ShotPreset` cannot be dashboard-tuned at all** — it is an enum with a final
-field. That is what gamepad 2's D-pad ±100 RPM is for: tune on the stick, read
-the number off telemetry, write it into the file.
+The dashboard forgets every edit when the robot restarts, so a number is not
+real until it is typed into `ShotPreset.java` as the new default. Write them down
+at the field, commit them at home.
 
 Two practical notes: the dependency needs internet on the next Gradle sync, so
 sync at home rather than at an event; and the dashboard is a development tool,
@@ -181,6 +186,60 @@ SHOT_DIP_RPM  ≈  (target − lowest) / 2
 Write it into `common/subsystems/Launcher.SHOT_DIP_RPM` (currently 150, an
 untested guess). This single number decides whether Auto's "fire 3 pollen"
 works at all, because `RobotCommands.fire()` finishes on the shot count.
+
+---
+
+## Gate 3b — "The wheel stops 400 short and then crawls" (30 min, on a stand)
+
+Reported 2026-12-02: the flywheel climbs to roughly 400 RPM below target, parks
+there, then creeps up over several seconds. **400 is not a coincidence — it is
+`BOOST_WINDOW_RPM`.** This gate is how you prove that from the driver's seat
+instead of guessing at code.
+
+**Step 0, and do not skip it — it costs two minutes and splits the problem in
+half.** Spin up to `LINE` (**A**, 2600), then to `CORNER` (**Y**, 3500). Write
+down where each one parks.
+
+- Short by about 400 **both times** (2200, then 3100) → the shortfall follows the
+  target, so it is the boost threshold. The rest of this gate applies.
+- Parks at the **same absolute RPM both times** → it is a hard ceiling and the
+  boost threshold is innocent. Either the wheel cannot physically go faster at
+  this voltage and load, or **the motor *type* on `outtakeMotor` is wrong in the
+  Driver Station config** — `setVelocity()` is silently clipped to the configured
+  type's maximum, and a motor configured as "REV Core Hex" instead of "REV HD
+  Hex" clips around 1100 RPM no matter what you ask for. Gate 0 checks config
+  *names*; this checks the *type* next to the name.
+
+Then: run `1 - Official Drive`, wheel on a stand, dashboard open, gamepad 2 **B**
+to spin up to `WALL`. On the dashboard graph, plot **`Error`** and **`Boosting`**.
+
+**Change one knob, write down what happened, then put it back.** One knob at a
+time is the whole point; two at once proves nothing.
+
+| # | Knob | Set it to | What it tells you |
+| --- | --- | --- | --- |
+| 1 | — | baseline | Does `Error` park near 400 while `Boost flips` keeps counting up? Flips climbing = the wheel is bouncing on the boost threshold, not holding a speed. That is the bug, visible as a number. |
+| 2 | `BOOST_WINDOW_RPM` | `99999` | Boost off entirely, pure speed controller from 0. Where does it park now? If it *still* stops short, the speed controller alone cannot reach the target, and boost was only hiding it. |
+| 3 | `I` | `1.6` (was 0.175) | With boost off, does the gap now close in about a second instead of forever? I is the only term that can fix an F that asks for too little power, and 0.175 is ~10× too small. |
+| 4 | `F` | ±2 at a time | `Suggested F` from gate 3 step 2 is the honest value. Too low = always short; too high = overshoots then hunts. |
+| 5 | `BOOST_WINDOW_RPM` `BOOST_HYSTERESIS_RPM` | `400`, then `200` | Boost back on, but it can no longer chatter: it stops at 400 below and will not restart until 600 below. `Boost flips` should settle to 1 or 2 per spin-up. |
+| 6 | `BOOST_WINDOW_RPM` | `100` | The brute-force version: boost carries the wheel nearly all the way, so the speed controller only has to hold, not climb. Watch for overshoot — the wheel coasts (`FLOAT`), so overshoot takes a while to bleed off. |
+
+**Pass:** target reached within about a second, `Error` settles inside
+`RPM_TOLERANCE`, `Boost flips` stops climbing once at speed.
+
+After editing `P`, `I` or `F`, press **X** to stop the wheel and **B** to spin it
+up again, and judge *that* run. Writing coefficients resets the hub's I term, so
+judging the wheel while you are still typing numbers means watching an integral
+that keeps restarting.
+
+Also record **`Battery`**, which is on the telemetry now. `F` is a fixed guess at
+how much power a given speed needs, and that guess is only right at one voltage.
+A result found at 13.2 V and a result found at 11.8 V are different results.
+
+Then do the honest last step: put every knob back to the committed default,
+confirm the bug comes back, and only then type the winning numbers into
+`Launcher.java`. A fix you cannot turn off and on again is not yet understood.
 
 ---
 
@@ -318,8 +377,10 @@ It's one constant and it fixes both alliances at once.
 ### 7b. `ShotPreset.AUTO_START` — the opening shot speed
 
 Still at the shoot pose. 2900 RPM is a guess derived from an old raw-power
-number. Nudge with gamepad 2 **D-pad up/down** (±100) until pollen score
-reliably, then write that value into `common/subsystems/ShotPreset`.
+number. Either nudge with gamepad 2 **D-pad up/down** (±100), or drag
+`ShotPreset.AUTO_START_RPM` in the dashboard with the wheel already spinning —
+both move the live target. Then write the winning value into
+`common/subsystems/ShotPreset` as the new default.
 
 ### 7c. Re-check `CORNER`
 

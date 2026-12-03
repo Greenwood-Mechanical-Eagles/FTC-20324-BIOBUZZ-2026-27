@@ -5,6 +5,7 @@ import com.qualcomm.robotcore.hardware.CRServo;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.HardwareMap;
+import com.qualcomm.robotcore.hardware.VoltageSensor;
 import com.qualcomm.robotcore.util.ElapsedTime;
 
 import org.firstinspires.ftc.robotcore.external.Telemetry;
@@ -57,9 +58,27 @@ public class Launcher {
     // Bare REV HD Hex, no gear cartridges = 28 ticks per rev.
     public static final double TICKS_PER_REV = 28;
 
-    // Flywheel PIDF from "Flywheel PIDF Tuner" (I is always P/10, D stays 0).
+    // Flywheel PIDF from "Flywheel PIDF Tuner" (D stays 0).
     // These are the values the TeleOp ran at the meet with.
+    //
+    // WHAT EACH ONE DOES, in the units the Control Hub uses (output 0..32767,
+    // error in encoder ticks/sec):
+    //   F = the guess. Output = F * target_ticks_per_sec. Set it to
+    //       32767 / (max ticks/sec measured by holding A in the PIDF Tuner).
+    //       F = 16 is a guess that the wheel maxes out at 2048 ticks/sec, i.e.
+    //       4388 RPM. If the real wheel is slower than that, F asks for too
+    //       little power and NO amount of P can make up the difference.
+    //   P = the nudge. 1.75 * 186 ticks/sec (a 400 RPM miss) = 326 of 32767,
+    //       which is 1% more power, worth about 45 RPM. That is why a 400 RPM
+    //       gap does not close on its own.
+    //   I = the slow grind that removes whatever F and P leave behind. It is the
+    //       ONLY term that can fix a bad F. The usual recipe is I = 0.1 * F
+    //       (about 1.6 here); 0.175 is 10x smaller, which is what "it creeps up
+    //       forever" looks like. Raise this one first, in the dashboard.
+    // These three are live: edit them in the dashboard and update() pushes them
+    // to the motor on the next loop.
     public static double P = 1.75;
+    public static double I = 0.175;
     public static double F = 16.0;
 
     // How close (RPM) to target counts as "at speed" / READY.
@@ -71,6 +90,19 @@ public class Launcher {
     // Full power until within this many RPM of target, then exact speed control.
     // Overshooting? Make BIGGER. Spin-up too slow? Make smaller. 99999 = boost off.
     public static double BOOST_WINDOW_RPM = 400;
+
+    // DEADBAND on leaving boost. Boost STOPS at (target - BOOST_WINDOW_RPM) but does
+    // not come back on until the wheel sags a further BOOST_HYSTERESIS_RPM below that.
+    //
+    // Why this exists: with 0, the two thresholds are the same number, so a wheel the
+    // speed controller cannot hold above (target - BOOST_WINDOW_RPM) flips in and out
+    // of boost every few loops. Each flip is a setMode() plus a fresh PIDF write, and
+    // both of those throw away the I term the hub had built up -- the one term that
+    // could have closed the gap. The wheel parks at exactly BOOST_WINDOW_RPM below
+    // target and inches up, which is the bug the students found.
+    // 0 = the old behavior, kept as the default so turning this up is a visible
+    // before/after rather than something already applied for you.
+    public static double BOOST_HYSTERESIS_RPM = 0;
 
     // -1.0 loads pollen INTO the flywheel.
     // MEASURED ON THE ROBOT 2026-11-25: the old note claimed +1.0 fed inwards
@@ -109,10 +141,23 @@ public class Launcher {
 
     private final DcMotorEx flywheel;
     private final CRServo feeder;
+    private final VoltageSensor battery;
+
+    // Which shot is selected, and the D-pad trim on top of it. Kept apart from
+    // targetRpm so a dashboard edit to the preset moves a wheel that is already
+    // spinning without throwing away the driver's trim.
+    private ShotPreset activePreset = null;
+    private double trimRpm = 0;
 
     private double targetRpm = 0;
     private double currentRpm = 0;
     private boolean boosting = false;
+
+    // What the motor was last told, so dashboard edits get pushed exactly once.
+    private double sentP = Double.NaN;
+    private double sentI = Double.NaN;
+    private double sentF = Double.NaN;
+    private int boostFlips = 0;
     private boolean firing = false;
     private boolean clearingJam = false;
     private boolean volleyActive = false;
@@ -136,33 +181,74 @@ public class Launcher {
         flywheel.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
         flywheel.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         flywheel.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT); // coasts down
-        flywheel.setVelocityPIDFCoefficients(P, P / 10.0, 0, F);
+        battery = hardwareMap.voltageSensor.iterator().next();
+        applyPidf();
+    }
+
+    /**
+     * Send P / I / F to the motor and remember what we sent.
+     *
+     * Writing coefficients resets the hub's I term, so this is only ever called
+     * when a number actually changed -- never every loop.
+     */
+    private void applyPidf() {
+        flywheel.setVelocityPIDFCoefficients(P, I, 0, F);
+        sentP = P;
+        sentI = I;
+        sentF = F;
     }
 
     // ----------------- Commands you give it -----------------
 
-    /** Spin up to a preset speed. The wheel keeps spinning until off(). */
+    /**
+     * Spin up to a preset speed. The wheel keeps spinning until off().
+     *
+     * The preset is remembered rather than copied, so editing WALL_RPM in the
+     * dashboard retargets a wheel that is already up to speed. Picking a shot
+     * clears the D-pad trim, because the trim belonged to the old shot.
+     */
     public void setTarget(ShotPreset preset) {
-        targetRpm = preset.rpm;
+        activePreset = preset;
+        trimRpm = 0;
+        refreshTarget();
     }
 
-    /** Spin up to an exact RPM (0 = off). */
+    /** Spin up to an exact RPM (0 = off). Drops out of preset tracking. */
     public void setTargetRpm(double rpm) {
+        activePreset = null;
+        trimRpm = 0;
         targetRpm = Math.max(0, rpm);
     }
 
     /** Nudge the current speed up or down (only while the wheel is on). */
     public void adjustTargetRpm(double deltaRpm) {
-        if (targetRpm > 0) {
+        if (targetRpm <= 0) {
+            return;
+        }
+        if (activePreset == null) {
             targetRpm = Math.max(MIN_ADJUST_RPM, targetRpm + deltaRpm);
+        } else {
+            // Clamp the trim itself, not the total, so holding D-pad down does not
+            // bank a huge negative trim that the next nudge up has to climb back out of.
+            trimRpm = Math.max(MIN_ADJUST_RPM - activePreset.rpm(), trimRpm + deltaRpm);
+            refreshTarget();
         }
     }
 
     /** Stop the flywheel and the feeder. */
     public void off() {
+        activePreset = null;
+        trimRpm = 0;
         targetRpm = 0;
         firing = false;
         clearingJam = false;
+    }
+
+    /** Re-read the selected preset, in case the dashboard moved it. */
+    private void refreshTarget() {
+        if (activePreset != null) {
+            targetRpm = Math.max(MIN_ADJUST_RPM, activePreset.rpm() + trimRpm);
+        }
     }
 
     /** true = feed pollen whenever the wheel is ready. false = stop feeding. */
@@ -218,16 +304,34 @@ public class Launcher {
 
     public void update() {
         currentRpm = flywheel.getVelocity() * 60.0 / TICKS_PER_REV;
+        refreshTarget();
+
+        // Dashboard edits to P / I / F land here. Change-gated: writing coefficients
+        // wipes the hub's I term, so doing it every loop would guarantee the wheel
+        // never closes the last bit of error.
+        if (P != sentP || I != sentI || F != sentF) {
+            applyPidf();
+        }
 
         // BOOST: far below target, use raw full power (avoids controller wind-up/overshoot).
-        boolean wantBoost = targetRpm > 0 && currentRpm < targetRpm - BOOST_WINDOW_RPM;
+        // Asymmetric thresholds: boost stops as soon as we are inside the window, but
+        // only restarts once the wheel has sagged BOOST_HYSTERESIS_RPM further below it.
+        boolean wantBoost;
+        if (targetRpm <= 0) {
+            wantBoost = false;
+        } else if (boosting) {
+            wantBoost = currentRpm < targetRpm - BOOST_WINDOW_RPM;
+        } else {
+            wantBoost = currentRpm < targetRpm - BOOST_WINDOW_RPM - BOOST_HYSTERESIS_RPM;
+        }
         if (wantBoost != boosting) {
+            boostFlips++;
             flywheel.setMode(wantBoost
                     ? DcMotor.RunMode.RUN_WITHOUT_ENCODER
                     : DcMotor.RunMode.RUN_USING_ENCODER);
             if (!wantBoost) {
                 // fresh start for the speed controller after boosting
-                flywheel.setVelocityPIDFCoefficients(P, P / 10.0, 0, F);
+                applyPidf();
             }
             boosting = wantBoost;
         }
@@ -334,5 +438,16 @@ public class Launcher {
         telemetry.addData("Shots", shotCount);
         telemetry.addData("Deepest dip this volley", "%.0f RPM (SHOT_DIP_RPM = %.0f)",
                 deepestDipRpm, SHOT_DIP_RPM);
+
+        // ---- Spin-up diagnosis. Graph "Error" and "Boosting" in the dashboard. ----
+        // Error parked near BOOST_WINDOW_RPM while Boost flips keeps climbing is the
+        // signature of the wheel fighting the boost threshold instead of the target.
+        telemetry.addData("Error", "%.0f RPM", targetRpm - currentRpm);
+        telemetry.addData("Boosting", boosting ? 1 : 0);
+        telemetry.addData("Boost flips", boostFlips);
+        telemetry.addData("Shot", activePreset == null
+                ? "manual" : String.format("%s %+.0f trim", activePreset, trimRpm));
+        telemetry.addData("PIDF in use", "P %.2f  I %.3f  F %.2f", sentP, sentI, sentF);
+        telemetry.addData("Battery", "%.2f V", battery.getVoltage());
     }
 }
